@@ -1,0 +1,26 @@
+This is a DOS driver, PCIBEL4.SYS (by Stavros957), which loads from CONFIG.SYS in real-mode DOS and relocates 64-bit PCI/PCIe memory regions (BARs) and bridge prefetchable windows located above 4 GB down below the 4 GB boundary.
+Its practical purpose is to let software or drivers running in 32-bit/real-mode DOS (where addresses above 0xFFFFFFFF are not directly reachable) access selected devices on an MSI MAG B460 (Intel B460 / Comet Lake) motherboard without disabling Above 4G Decoding / ReBAR for the GPU.
+
+Which devices it targets (and which it skips)
+
+The is_target_device routine filters only specific PCI classes:
+- USB (0x0C / 0x03) - e.g., PCH xHCI and ASMedia ASM3241.
+- Audio (0x04 / 0x01, 0x03, 0x80) - HD Audio, AC'97, and Intel DSP.
+- Storage (0x01 / 0x01, 0x04, 0x06, 0x08) - IDE, SATA, RAID, and NVMe.
+- GPU / ReBAR protection (subtree_has_blocker) - if a PCIe bridge hosts a non-target device with a large 64-bit BAR above 4 GB (specifically a display controller of class 0x03, a BAR of size >= 16 MB, or an unsized >= 4 GB BAR), the bridge is skipped and logged with SKIP.
+
+How it works step by step (main_init)
+
+1. Command-line switch parsing (parse_cmd_switches): Accepts optional case-insensitive flags prefixed with / or -:
+   - No switch: full on-screen logging via BIOS int 0x10 (0x0E).
+   - /S: summary only (banner, relocated count, and ERR lines).
+   - /Q: quiet mode (ERR lines only; overrides /S if both are given).
+2. Safe MMIO floor calculation: Reads the TOLUD register (00:00.0, offset 0xBC), falls back to 0x80000000 if the value is out of range, and enforces a minimum floor of max(TOLUD, 0xB0000000) (MMIO_FLOOR_MIN) with a ceiling of 0xDFFFFFFF (MMIO_CEILING).
+3. Existing region reservation: Records the PCIEXBAR ECAM region (00:00.0, offset 0x60/0x64, 64/128/256 MB if mapped below 4 GB) in used_ranges, along with all existing <4GB BARs and bridge windows.
+4. PCI bus scan (scan_bus & probe_node_bars): Recursively scans starting at bus 0 via ports 0xCF8/0xCFC (up to MAX_NODES = 96 nodes) and sizes BARs by temporarily writing 0xFFFFFFFF while I/O, Memory Space, and Bus Master (bits 0..2 of Command register 0x04) are disabled.
+5. Bridge subtree layout (mark_relocation_roots & layout_subtree): Finds the highest ancestor bridge with a 64-bit prefetchable window above 4 GB serving target devices without blockers, rounds the total required size to 1 MB, and assigns new addresses largest allocation first.
+6. Hardware programming & readback (program_relocated & standalone pass): Temporarily disables the Command register, writes the new <4GB bridge limits (0x24, 0x28 = 0, 0x2C = 0) and BARs (zeroing the upper 32-bit DWORD), restores the Command register, checks bits 0..2 for mismatches (ERR: PCI Command reg mismatch), and prints readback (RB HI:LO). It then relocates any standalone 64-bit target BARs still above 4 GB.
+7. Minimal memory footprint: After INIT finishes, it keeps only the 18-byte device driver header (HEADER_SIZE = 0x0012) resident in memory.
+
+- CONFIG.SYS (as the first line): DEVICE=C:\DOS\PCIBEL4.SYS (optionally with /S or /Q)
+  Afterwards, XMS (e.g., HIMEM.SYS, XMGR.SYS, or HIMEMX.EXE) and EMM managers (e.g., EMM386.EXE, JEMM386.EXE, or QEMM386.SYS) can be loaded.

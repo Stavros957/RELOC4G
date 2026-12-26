@@ -1,0 +1,123 @@
+PCI4G (pci4g.asm -> PCI4G.COM)
+Author: Stavros957
+Operation Guide and Command-Line Reference
+==========================================
+
+1. WHAT IT DOES
+---------------
+PCI4G is a 16-bit DOS utility (NASM, flat .COM binary with no DPMI requirement)
+that detects eligible PCI/PCIe devices whose 64-bit Memory BAR0 is mapped above
+4 GiB (high dword != 0) and safely relocates BAR0 below 4 GiB (32-bit address,
+high dword = 0).
+
+Execution flow:
+1) Parses command-line switches from the PSP tail (0x0080). If /? or /H is
+   given, prints usage help and exits immediately without touching hardware.
+2) Briefly enables Big Real / Unreal Mode (4 GiB limit on FS) when running in
+   pure real mode (CR0.PE = 0). Under EMM386 or another V86 monitor, it skips
+   Unreal Mode safely and reads only memory below 1 MiB.
+3) Scans ACPI tables to locate the MCFG ECAM base address so it can be reserved
+   and never overlapped by a relocated BAR0:
+   - Direct check at physical address 0x000F05B0.
+   - EBDA region (from the BDA segment at 0040:000E up to 0xA000:0000).
+   - BIOS ROM region 0xE0000..0xFFFFF (0x2000 paragraphs / 128 KiB).
+   - Fallback region 0x80000..0x9FFFF.
+   - INT 15h AX=E820h memory map (type 3 ACPI Reclaimable and type 4 ACPI NVS).
+   - Verifies the "RSD PTR " signature and 20-byte checksum, walks the XSDT,
+     and records MCFG when located below 4 GiB.
+4) Indexes active 32-bit MMIO ranges (256 MiB for MCFG ECAM when below 4 GiB,
+   plus active 32-bit PCI Memory BARs using probed sizes while clamping abnormal
+   values above 256 MiB).
+5) Scans PCI configuration space (ports 0xCF8 / 0xCFC) for allow-listed device
+   classes not excluded via /X.
+6) For each matching device with a 64-bit Memory BAR0 ((BAR0 & 0x06) == 0x04)
+   and high dword != 0:
+   - Clears the Memory Space Decode bit (Command register bit 1) briefly,
+     probes the BAR0 size, and restores both BAR0 and Command immediately.
+   - Accepts only BAR0 sizes from 256 B (0x100) to 1 MiB (0x100000), enforcing
+     at least 4 KiB (0x1000) natural alignment.
+   - Resolves the parent bridge 32-bit window (non-prefetchable registers
+     0x20/0x22, or 32-bit prefetchable registers 0x24/0x26 when upper base/limit
+     registers 0x28/0x2C are 0). For bus 0, searches 0x80000000..0xFEBFFFFF,
+     preferring 0xD0000000..0xFEBFFFFF first.
+   - Picks a free aligned 32-bit address without overlap and reserves it so
+     subsequent devices never collide with it.
+   - Without /A, prints the plan only ([DRY]). With /A, writes the new low dword
+     (preserving the lower 4 flag bits), zeros the high dword (register 0x14),
+     re-enables Memory Space Decode, and prints [OK].
+
+
+2. BASIC USAGE
+------------------------
+
+Syntax:
+  PCI4G.COM [/A] [/U] [/Q] [/X:VVVV:DDDD] [/? | /H]
+
+Switches accept either "/" or "-" prefixes and are case-insensitive.
+
+
+3. COMMAND-LINE OPTIONS
+-----------------------
+(no arguments)
+  Dry-run mode. Leaves hardware BAR0 values unchanged and prints one compact
+  line per candidate device ending with [DRY].
+
+/A (or -A)
+  Applies eligible BAR0 relocations below 4 GiB to hardware and prints [OK]
+  unless /Q is also specified.
+
+/U (or -U)
+  Skips USB controllers (class 0C:03). Useful when DOS boots from a USB flash
+  drive or uses an active USB keyboard on the same controller.
+
+/Q (or -Q)
+  Quiet mode. Suppresses all console output for clean AUTOEXEC.BAT execution.
+
+/X:VVVV:DDDD (or /X=VVVV:DDDD)
+  Excludes a specific PCI device by 4-digit hex Vendor ID (VVVV) and Device ID
+  (DDDD), for example /X:8086:A36D. May be repeated up to 16 times.
+
+/? or /H (or -? / -H)
+  Displays usage help, switches, and supported classes, then exits immediately.
+
+
+4. SUPPORTED PCI CLASSES (Class:Subclass)
+-----------------------------------------
+  04:03   HDA       HD Audio Controllers
+  04:01   MMAUD     Multimedia Audio (legacy PCIe sound cards)
+  0C:03   xHCI/USB  USB Controllers (prog-if 0x30 shown as xHCI;
+                    USB4/Thunderbolt NHI with prog-if 0x40 is always skipped)
+  02:00   ETH       Ethernet Network Controllers
+  08:05   SDHC      SD Host Controllers / Card Readers
+  07:00   SER       Serial Controllers
+  07:01   LPT       Parallel Controllers
+  0C:05   SMBUS     SMBus Controllers
+  0C:80   I2C/GPIO  Other Serial Bus (I2C / GPIO / Serial Bus)
+
+
+5. CONSOLE OUTPUT FORMAT
+------------------------
+Header:
+  PCI4G by Stavros957 (/? for help)
+
+One line per candidate device:
+  <Tag> <BB:DD.F> -> 0x<NEW_BAR0> [DRY]
+  <Tag> <BB:DD.F> -> 0x<NEW_BAR0> [OK]
+
+When no eligible device has BAR0 above 4 GiB:
+  No >4G BAR0 candidates.
+
+
+6. EXAMPLES
+-----------
+  PCI4G.COM
+    Dry-run scan without modifying hardware.
+
+  PCI4G.COM /A
+    Relocate all eligible devices below 4 GiB.
+
+  PCI4G.COM /A /U /Q
+    Silent AUTOEXEC.BAT relocation while skipping USB controllers.
+
+  PCI4G.COM /A /X:8086:A36D /X:10EC:8168
+    Relocate eligible devices while excluding two specific Vendor:Device IDs.
