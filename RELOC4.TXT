@@ -1,0 +1,153 @@
+================================================================================
+RELOC4.COM - USER DOCUMENTATION & TECHNICAL OVERVIEW
+Version: 2026 | Author: Stavros957
+================================================================================
+
+1. OVERVIEW & HOW IT WORKS
+--------------------------------------------------------------------------------
+RELOC4.COM is a 16-bit DOS utility (running in Real Mode and utilizing Unreal 
+Mode for 4 GiB physical memory access) [0.1.1].
+
+Its primary function is to detect eligible PCI/PCIe devices whose 64-bit Memory 
+BAR0 (Base Address Register 0) entries have been mapped by the BIOS/UEFI above 
+the 4 GiB boundary (> 0xFFFFFFFF) and dynamically relocate them to properly 
+aligned 32-bit addresses below 4 GiB (< 0xFFFFFFFF) [0.1.1].
+
+Step-by-Step Execution Flow:
+- Enables Big Real / Unreal Mode (via the FS segment register and A20 gate 
+  verification) to read physical memory up to 4 GiB [0.1.1].
+- Parses ACPI tables (RSDP -> XSDT -> MCFG) to determine the PCIe ECAM 
+  (MMCONFIG) base address and bus-range span, ensuring it is reserved to 
+  prevent address collisions [0.1.1].
+- Sweeps all PCI buses (0-255), devices (0-31), and functions (0-7) via I/O 
+  ports 0x0CF8 / 0x0CFC, indexing all active 32-bit MMIO spans into an internal 
+  allocation pool [0.1.1].
+- Resolves the 32-bit memory aperture of the parent PCI-to-PCI bridge for each 
+  candidate device (or uses 0x80000000 - 0xFEBFFFFF for root bus 0 devices) [0.1.1].
+- Probes the BAR0 size (requires a power-of-two span between 256 Bytes and 
+  1 MiB) and finds an unused, aligned 32-bit memory gap (preferring addresses 
+  at or above 0xD0000000, falling back to the start of the bridge window) [0.1.1].
+- When invoked with the /A switch, temporarily disables Memory Space decoding 
+  in the PCI Command register, writes the new 32-bit BAR0 base address (zeroing 
+  the upper 32 bits), and re-enables Memory Space decoding [0.1.1].
+
+
+2. TARGET AUDIENCE & USE CASE
+--------------------------------------------------------------------------------
+RELOC4 is designed for retro-computing enthusiasts, hardware collectors, and 
+system builders running legacy operating systems (such as MS-DOS, Windows 
+98/ME, Windows XP 32-bit, etc.) on modern or semi-modern x86/x64 hardware [0.1.1].
+
+Many modern UEFI implementations (especially when "Above 4G Decoding" is 
+enabled or on platforms with partial Legacy CSM support) assign 64-bit MMIO 
+addresses above 4 GiB to onboard peripherals [0.1.1]. Legacy 32-bit operating systems 
+without PAE and real-mode DOS drivers cannot address memory above 4 GiB, 
+causing these devices to fail initialization (e.g., Error Code 12 in Windows 
+Device Manager) [0.1.1]. RELOC4 resolves this conflict at boot time prior to OS 
+initialization [0.1.1].
+
+
+3. COMPATIBLE MOTHERBOARDS & SUPPORTED DEVICES
+--------------------------------------------------------------------------------
+A. Motherboard & Platform Requirements:
+- Intel or AMD x86/x64 motherboards featuring a Legacy BIOS or UEFI with CSM 
+  (Compatibility Support Module) capable of booting into pure DOS Real Mode [0.1.1].
+- Systems that map PCIe/PCI 64-bit BARs above 4 GiB (commonly Intel Sandy 
+  Bridge / Ivy Bridge / Haswell and newer platforms, as well as modern AMD 
+  chipsets) [0.1.1].
+- Note: RELOC4 MUST be run in pure Real Mode (CR0.PE == 0) [0.1.1]. It will not 
+  execute inside a Windows DOS box or if memory managers that switch the CPU 
+  into Protected/V86 mode (such as EMM386 or QEMM) are loaded beforehand [0.1.1].
+
+B. Supported PCI Device Classes:
+RELOC4 automatically targets the following PCI device classes (provided their 
+BAR0 span is between 256 Bytes and 1 MiB) [0.1.1]:
+- Audio: Intel HD Audio (04:03) [HDA], Multimedia Audio (04:01) [MMAUD] [0.1.1]
+- USB: USB 1.1/2.0/3.x Controllers (0C:03) [USB / xHCI] (excludes ProgIF 0x40 / 
+  USB4 host interfaces) [0.1.1]
+- Networking: Ethernet Controllers (02:00) [ETH], Wi-Fi / Other Network 
+  Controllers (02:80) [WIFI] [0.1.1]
+- Storage: SATA AHCI (01:06) [SATA], NVMe (01:08) [NVME], SD Host Controllers 
+  (08:05) [SDHC] [0.1.1]
+- Communications & Peripherals: Serial Ports (07:00) [SER], Parallel Ports 
+  (07:01) [LPT], SMBus (0C:05) [SMBUS], Serial Bus / I2C / GPIO (0C:80) 
+  [I2C/GPIO], Bluetooth (0D:11) [BT], DASP Controllers (11:80) [DASP] [0.1.1]
+
+
+4. COMMAND-LINE USAGE & PARAMETERS
+--------------------------------------------------------------------------------
+Syntax:
+RELOC4.COM [/A] [/U] [/S] [/N] [/E] [/Q | /M | /V] [/X:VVVV:DDDD] [/? | /H] [0.1.1]
+
+Options:
+(no arguments)
+    Performs a safe dry-run with minimal output (identical to /M). No hardware 
+    registers are modified [0.1.1].
+
+/A  (Apply)
+    Commits the calculated 32-bit BAR0 changes to hardware [0.1.1].
+
+/U  (Skip USB)
+    Skips all USB controllers (PCI Class 0C:03) [0.1.1].
+
+/S  (Skip Storage)
+    Skips storage controllers: SATA (01:06) and NVMe (01:08) [0.1.1].
+
+/N  (Skip Network/Wi-Fi)
+    Skips Wi-Fi and other wireless network controllers (02:80) [0.1.1].
+
+/E  (Skip Ethernet)
+    Skips wired Ethernet controllers (02:00) [0.1.1].
+
+/Q  (Quiet Mode)
+    Suppresses all console output. Ideal for unattended execution inside 
+    AUTOEXEC.BAT [0.1.1].
+
+/M  (Minimal Mode - Default)
+    Outputs a single summary line per >4 GiB candidate device 
+    (e.g., "HDA 00:1F.3 -> 0xD0000000 [OK]") [0.1.1].
+
+/V  (Verbose Mode)
+    Displays detailed diagnostics for both movable >4 GiB devices and devices 
+    already residing below 4 GiB, including Vendor:Device IDs, original 64-bit 
+    BAR0 values, BAR span size, and parent bridge memory windows [0.1.1].
+
+/X:VVVV:DDDD  (Exclude Device)
+    Excludes a specific device by its 16-bit hexadecimal Vendor ID (VVVV) and 
+    Device ID (DDDD) [0.1.1]. May be specified multiple times up to 16 entries 
+    (also accepts /X=VVVV:DDDD) [0.1.1].
+
+/? or /H
+    Displays the built-in help screen and exits [0.1.1].
+
+
+5. USAGE EXAMPLES
+--------------------------------------------------------------------------------
+1. Inspect the system and preview potential relocations without making changes:
+   RELOC4.COM /V
+
+2. Relocate all eligible >4 GiB BAR0 devices below 4 GiB:
+   RELOC4.COM /A
+
+3. Relocate eligible devices while skipping USB and SATA/NVMe controllers:
+   RELOC4.COM /A /U /S
+
+4. Relocate eligible devices while excluding a specific device (e.g., 8086:15B8):
+   RELOC4.COM /A /X:8086:15B8
+
+5. Unattended execution at boot (add to C:\AUTOEXEC.BAT before EMM386/Windows):
+   C:\DOS\RELOC4.COM /A /Q
+
+
+6. IMPORTANT NOTES & LIMITATIONS
+--------------------------------------------------------------------------------
+- Single BAR0 Scope: RELOC4 only relocates 64-bit BAR0 registers [0.1.1]. Devices 
+  relying on secondary 64-bit BARs (such as BAR2/BAR4 on discrete GPUs with 
+  large VRAM apertures) are intentionally untouched.
+- Volatile Changes: Modifications are written directly to PCI Configuration 
+  Space in hardware and persist until the system is rebooted or powered off.
+- Recommended Workflow: Always run RELOC4.COM /V first (without /A) to verify 
+  the detected devices and target memory windows before applying changes.
+- Building from Source: Assemble with Netwide Assembler (NASM) using:
+  nasm -f bin RELOC4.ASM -o RELOC4.COM [0.1.1]
+================================================================================
