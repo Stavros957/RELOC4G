@@ -1,92 +1,86 @@
-PCI4G & PCIBEL4.SYS
+# RELOC4.COM & PCIBEL4.SYS — >4 GiB PCI/PCIe MMIO Relocation Utilities for DOS
 
-DOS utilities by Stavros957 for detecting and safely relocating 64-bit PCI/PCIe memory regions (BARs) and prefetchable bridge windows located above 4 GiB down below the 4 GiB (32-bit) boundary.
+This repository provides two 16-bit x86 DOS utilities—**`RELOC4.COM`** and **`PCIBEL4.SYS`**—engineered for bare-metal real-mode DOS environments running on modern UEFI and 64-bit x86/x64 systems. Both utilities solve the **"Above 4G Decoding"** hardware initialization barrier by dynamically reassigning 64-bit PCI/PCIe Base Address Registers (BARs) and bridge apertures from above the 4 GiB boundary (`0x100000000+`) down into collision-free, naturally aligned 32-bit physical address space below 4 GiB.
 
-Contents
+---
 
-• Overview
-• PCI4G (`PCI4G.COM`)
-	• How It Works
-	• Supported PCI Classes
-• PCIBEL4.SYS
-	• Motherboard Compatibility
-	• Targeted Devices and GPU / ReBAR Protection
-	• How It Works
-• Documentation
+## Target Use Case & Audio Emulation Compatibility
 
-Overview
+Modern UEFI firmware routinely maps 64-bit Memory-Mapped I/O (MMIO) resources above 4 GiB during POST to maximize contiguous address space for 64-bit operating systems. However, legacy 16-bit real-mode DOS, 32-bit protected-mode DOS extenders (such as `HDPMI32i` or `DOS/4GW`), and real-mode drivers cannot natively reach physical addresses above `0xFFFFFFFF` without complex PAE/long-mode paging layers. As a result, integrated peripherals mapped above 4 GiB appear invisible or non-functional under DOS.
 
+These utilities are specifically designed to restore full hardware accessibility for modern DOS legacy audio emulators—most notably **SBEMU** and **VSBHDA**—as well as DOS USB, storage, and networking stacks:
 
-Utility	Type	Execution	Relocation Scope
-PCI4G.COM
-	16-bit flat .COM binary (NASM, no DPMI)	Run from DOS	64-bit Memory BAR0 (256 B–1 MiB) on allow-listed classes
-PCIBEL4.SYS
-	Real-mode DOS device driver	Loaded via CONFIG.SYS	64-bit bridge prefetchable windows and standalone target BARs
+* **Audio Controllers (SBEMU / VSBHDA):** Relocates High Definition Audio (HDA), AC'97, and Intel Smart Sound / DSP MMIO registers below 4 GiB so sound emulation TSRs can initialize codecs, ring buffers, and DMA engines.
+* **USB Host Controllers:** Moves xHCI, EHCI, UHCI, and OHCI MMIO spaces below 4 GiB so DOS USB drivers (such as `USBUHCI` / `USBXHCI`) can enumerate HID keyboards, mice, and mass storage devices.
+* **Storage & Peripheral Buses:** Brings AHCI/SATA, NVMe, SDHC, Serial/Parallel, SMBus, and I2C/GPIO controllers into the 32-bit physical address window.
 
+---
 
-PCI4G (pci4g.asm -> PCI4G.COM)
+## Shared Low-Level PCI Hardware Mechanics
 
-PCI4G.COM is a 16-bit DOS utility (NASM, flat .COM binary with no DPMI requirement) that detects eligible PCI/PCIe devices whose 64-bit Memory BAR0 is mapped above 4 GiB (high dword != 0) and safely relocates BAR0 below 4 GiB (32-bit, high dword = 0).
+Both programs communicate directly with PCI Configuration Space through standard Configuration Mechanism #1 I/O ports (`0x0CF8` for `CONFIG_ADDRESS` and `0x0CFC` for `CONFIG_DATA`) and enforce strict hardware safety protocols:
 
-How It Works
+1. **Non-Destructive BAR Aperture Probing:**
+   * Before measuring any BAR, the utilities save the original 16-bit PCI Command register (`0x04`) and temporarily clear bits `0` (I/O Space), `1` (Memory Space), and `2` (Bus Master) to prevent hardware bus contention or spurious memory cycles while probing.
+   * `0xFFFFFFFF` is written to the target BAR (and its upper 32-bit DWORD at `BAR + 4` for 64-bit memory descriptors). Reading the register back reveals the hardware-hardwired address mask, which is bitwise-inverted and incremented (`~mask + 1`) to calculate the exact power-of-two aperture size.
+   * Original BAR values and the Command register are immediately restored after sizing.
+2. **Collision-Free Address Pool & Natural Alignment:**
+   * All active `<4 GiB` 32-bit BARs, `<4 GiB` 64-bit BARs, and existing PCI-to-PCI bridge memory windows are cataloged into a sorted/indexed reservation pool prior to relocation.
+   * Every candidate allocation enforces strict PCI-compliant **natural alignment** (e.g., a 64 KiB BAR is aligned to a `0x10000` boundary; a 1 MiB bridge window is aligned to a `0x100000` boundary) and verifies that the end address never wraps or exceeds the upper MMIO ceiling.
+3. **Atomic 64-Bit BAR Reprogramming:**
+   * When committing changes to hardware, I/O, Memory, and Bus Master decoding are disabled on the target device.
+   * The newly computed 32-bit physical base address is merged with the original lower 4 attribute/type flag bits (`BAR & 0x0F`) and written to the low BAR register, while `0x00000000` is written to the upper 32-bit BAR register (`BAR + 4`).
+   * Finally, the original PCI Command register bits are restored (ensuring Memory Space Enable bit `1` is active).
 
-• Briefly enables Big Real / Unreal Mode (4 GiB limit on FS) when running in pure real mode (CR0.PE = 0); under EMM386 or another V86 monitor, it skips Unreal Mode and reads only memory below 1 MiB.
-• Scans ACPI tables (direct check at physical address 0x000F05B0, EBDA region, BIOS ROM 0xE0000..0xFFFFF, fallback region 0x80000..0x9FFFF, and the INT 15h AX=E820h memory map for types 3 and 4), verifies the "RSD PTR " signature and 20-byte checksum, walks the XSDT, and records the MCFG ECAM base address when located below 4 GiB.
-• Indexes active 32-bit MMIO ranges (256 MiB for MCFG ECAM when below 4 GiB, plus active 32-bit PCI Memory BARs using probed sizes clamped at 256 MiB).
-• Scans PCI configuration space (ports 0xCF8 / 0xCFC) for allow-listed device classes.
-• For each matching device with a 64-bit Memory BAR0 ((BAR0 & 0x06) == 0x04) above 4 GiB, briefly clears the Memory Space Decode bit (Command register bit 1), probes the BAR0 size, and restores both registers immediately.
-• Accepts BAR0 sizes from 256 B (0x100) to 1 MiB (0x100000), enforcing at least 4 KiB (0x1000) natural alignment.
-• Resolves the parent bridge 32-bit window (registers 0x20/0x22, or 0x24/0x26 when 0x28/0x2C are 0). For bus 0, searches 0x80000000..0xFEBFFFFF, preferring 0xD0000000..0xFEBFFFFF first, and reserves a free aligned address without overlap.
-• When applying changes, writes the new low dword (preserving the lower 4 flag bits), zeros the high dword (register 0x14), and re-enables Memory Space Decode.
+---
 
-Supported PCI Classes (Class:Subclass)
+## Detailed Breakdown of `RELOC4.COM`
 
+`RELOC4.COM` is a standalone 16-bit DOS `.COM` executable designed to be invoked interactively or from `AUTOEXEC.BAT` prior to loading protected-mode extenders and audio TSRs.
 
-Class	Tag	Description
-04:03
-	HDA	HD Audio Controllers
-04:01
-	MMAUD	Multimedia Audio (legacy PCIe sound cards)
-0C:03
-	xHCI/USB	USB Controllers (prog-if 0x30 shown as xHCI; USB4/Thunderbolt NHI with prog-if 0x40 is always skipped)
-02:00
-	ETH	Ethernet Network Controllers
-08:05
-	SDHC	SD Host Controllers / Card Readers
-07:00
-	SER	Serial Controllers
-07:01
-	LPT	Parallel Controllers
-0C:05
-	SMBUS	SMBus Controllers
-0C:80
-	I2C/GPIO	Other Serial Bus (I2C / GPIO / Serial Bus)
+* **Unreal Mode (Big Real Mode) & A20 Gate Handling:**
+  * Verifies CPU mode (`SMSW` / `CR0.PE == 0`) and tests the A20 address line (`0000:0500` vs `FFFF:0510`) to ensure physical memory does not wrap at 1 MiB.
+  * Loads a temporary flat 4 GiB Global Descriptor Table (`GDT`), toggles Protected Mode briefly to load selector `0x0008` into segment register `FS`, and returns to Real Mode—granting `FS` full 32-bit physical read access across the entire 4 GiB address space.
+* **ACPI Table Discovery (`RSDP` $\rightarrow$ `XSDT` $\rightarrow$ `MCFG`):**
+  * Scans legacy BIOS/EBDA regions (`0xF05B0`, EBDA segment, `0xE0000`, `0x80000`) and falls back to `INT 15h / E820h` ACPI Reclaimable/NVS memory regions using Unreal Mode to locate the ACPI Root System Description Pointer (`RSDP`).
+  * Traverses the Extended System Description Table (`XSDT`) to find the `MCFG` table, extracting the exact base address and bus-range span (`(EndBus - StartBus + 1) << 20`) of the PCIe Enhanced Configuration Access Mechanism (ECAM) window and reserving it in the MMIO pool.
+* **Bridge Aperture Verification & Top-Down Placement:**
+  * Scans PCI Buses `0–255`, Devices `0–31`, and Functions `0–7`, targeting endpoint `BAR0` (`0x10`/`0x14`) entries mapped above 4 GiB whose sizes fall within `[256 B, 1 MiB]`.
+  * For devices located behind a PCI-to-PCI bridge (`Bus > 0`), `RELOC4.COM` locates the parent bridge via its Secondary Bus register (`0x19`) and reads its Non-Prefetchable (`0x20`) or 32-bit Prefetchable (`0x24`–`0x2C`) memory window. It ensures the relocated `BAR0` is placed strictly inside an active `<4 GiB` window already routed by the parent bridge.
+  * Prioritizes high 32-bit MMIO gaps starting at `0xD0000000` (up to `0xFEBFFFFF` on Bus 0) before falling back to lower available bridge/MMIO apertures.
 
+---
 
-PCIBEL4.SYS
+## Detailed Breakdown of `PCIBEL4.SYS`
 
-PCIBEL4.SYS is a real-mode DOS device driver loaded from CONFIG.SYS that relocates 64-bit PCI/PCIe memory regions (BARs) and bridge prefetchable windows located above 4 GB down below the 4 GB boundary, letting 32-bit/real-mode DOS software access selected devices without disabling Above 4G Decoding / ReBAR for the GPU.
+`PCIBEL4.SYS` is a 16-bit Real-Mode (`.386`) installable DOS character device driver (`PCIBEL4$`) loaded during early system initialization via `CONFIG.SYS`. Once initialization completes, it shrinks its memory footprint down to its 18-byte device driver header (`0x0012` bytes), leaving virtually zero resident RAM overhead.
 
-Motherboard Compatibility
+* **Chipset `TOLUD` & `PCIEXBAR` Detection:**
+  * Queries the Host Bridge (`00:00.0`) directly in pure Real Mode without requiring Unreal Mode or ACPI parsing.
+  * Reads the Top of Low Usable DRAM (`TOLUD` at offset `0xBC`, masked to `0xFFF00000` and clamped to a minimum floor of `0xB0000000` and ceiling of `0xDFFFFFFF`) to establish the lowest safe physical address above system RAM.
+  * Reads the `PCIEXBAR` registers (`0x60`/`0x64`) on `00:00.0` to determine whether the 64 MB, 128 MB, or 256 MB ECAM region resides below 4 GiB, automatically marking it as reserved.
+* **Recursive PCI/PCIe Topology Walk & Deduplication:**
+  * Performs a recursive depth-first traversal starting from Bus `0` across all PCI-to-PCI bridges (`Header Type 0x01`), using a 256-bit `bus_visited` bitmap (`BTS` instruction) and Bus:Device:Function (`BDF`) deduplication to prevent infinite loops or duplicate entries.
+  * Tracks parent-child relationships across the entire PCIe fabric and probes all 6 BAR slots (`0x10`–`0x24`) on endpoints as well as bridge prefetchable windows (`0x24`–`0x2C`).
+* **Subtree Blocker Protection & Largest-First Packing:**
+  * Identifies the highest ancestor PCIe bridge whose 64-bit prefetchable window (`0x24`–`0x2C`) sits above 4 GiB and hosts a target device (USB, Audio, or Storage).
+  * Inspects every descendant leaf device under that bridge for **blocker BARs**—such as display controllers (`Base Class 0x03`) or any non-target `>4 GiB` BAR $\ge 16\text{ MiB}$ (e.g., discrete GPUs with Resizable BAR / Smart Access Memory enabled). If a blocker is present, that bridge subtree is safely skipped so system video and large framebuffer mappings remain undisturbed.
+  * For eligible subtrees, `PCIBEL4.SYS` runs a two-pass recursive layout engine: **Pass 1** computes the exact 1 MiB-aligned total window size required; **Pass 2** sorts all child BARs and nested bridge windows in **descending order by size (largest first)** to eliminate alignment padding waste, reprograms the bridge's `<4 GiB` Prefetchable Base/Limit registers (`0x24`–`0x2C`), updates all downstream 64-bit BARs, and verifies register readback.
+  * Any remaining standalone `>4 GiB` target BARs (such as integrated PCH xHCI, HD Audio/DSP, or non-prefetchable 64-bit BARs on Root Complex endpoints) are individually relocated into free `<4 GiB` MMIO gaps.
 
-Note: pcibel4.sys was created for the MSI MAB B460 Intel (Intel B460 / Comet Lake) motherboard, and compatibility with other motherboards is unknown.
+---
 
-Targeted Devices and GPU / ReBAR Protection
+## Architectural Comparison
 
-• USB (0x0C / 0x03): e.g., PCH xHCI and ASMedia ASM3241.
-• Audio (0x04 / 0x01, 0x03, 0x80): HD Audio, AC'97, and Intel DSP.
-• Storage (0x01 / 0x01, 0x04, 0x06, 0x08): IDE, SATA, RAID, and NVMe.
-• GPU / ReBAR protection (subtree_has_blocker): if a PCIe bridge hosts a non-target device with a large 64-bit BAR above 4 GB (display controller of class 0x03, a BAR of size >= 16 MB, or an unsized >= 4 GB BAR), the bridge is skipped (SKIP).
-
-How It Works
-
-• Computes a safe MMIO floor by reading the TOLUD register (00:00.0, offset 0xBC), falling back to 0x80000000 if out of range, and enforcing a minimum floor of max(TOLUD, 0xB0000000) (MMIO_FLOOR_MIN) with a ceiling of 0xDFFFFFFF (MMIO_CEILING).
-• Reserves the PCIEXBAR ECAM region (00:00.0, offset 0x60/0x64, 64/128/256 MB if mapped below 4 GB) in used_ranges, along with all existing <4 GB BARs and bridge windows.
-• Recursively scans PCI buses starting at bus 0 via ports 0xCF8/0xCFC (up to MAX_NODES = 96 nodes) and sizes BARs by temporarily writing 0xFFFFFFFF while I/O, Memory Space, and Bus Master (bits 0..2 of Command register 0x04) are disabled.
-• Finds the highest ancestor bridge with a 64-bit prefetchable window above 4 GB serving target devices without blockers, rounds the required size to 1 MB, and assigns new addresses largest allocation first.
-• Programs the new <4 GB bridge limits (0x24, 0x28 = 0, 0x2C = 0) and BARs (zeroing the upper 32-bit DWORD), restores the Command register, checks bits 0..2 for mismatches, prints readback (RB HI:LO), and then relocates any standalone 64-bit target BARs still above 4 GB.
-• After INIT finishes, keeps only the 18-byte device driver header (HEADER_SIZE = 0x0012) resident in memory.
-
-Documentation
+| Feature / Attribute | `RELOC4.COM` | `PCIBEL4.SYS` |
+| :--- | :--- | :--- |
+| **Binary Format & Stage** | DOS `.COM` executable (run at prompt or `AUTOEXEC.BAT`) | DOS `.SYS` character device driver (loaded in `CONFIG.SYS`) |
+| **Resident Memory Footprint** | `0` bytes (terminates via `INT 21h / 4Ch`) | `18` bytes (`0x0012` driver header retained after `INIT`) |
+| **CPU / Memory Mode** | 16-bit Real Mode + **Unreal Mode (`FS` 4 GiB flat)** | Pure 16-bit Real Mode (`.386` instructions) |
+| **RAM / ECAM Boundary Source** | ACPI `RSDP` $\rightarrow$ `XSDT` $\rightarrow$ `MCFG` table parsing | Host Bridge (`00:00.0`) `TOLUD` (`0xBC`) & `PCIEXBAR` (`0x60`) |
+| **PCI Scan Method** | Flat linear `Bus:Dev:Fn` sweep (`0–255`) | Recursive hierarchy walk with `256`-bit visited bitmap |
+| **Target BAR Scope** | Endpoint `BAR0` only (`256 B` to `1 MiB`) | All endpoint BARs (`BAR0`–`BAR5`) + nested bridge windows |
+| **PCIe Bridge Reprogramming** | Read-only (uses existing `<4 GiB` parent bridge windows) | **Active** (relocates entire `>4 GiB` bridge prefetchable windows) |
+| **GPU / ReBAR Protection** | Implicit (only moves individual endpoint `BAR0` $\le 1\text{ MiB}$) | Explicit subtree blocker scan (skips bridges hosting GPUs / $\ge 16\text{ MiB}$ BARs) |
 
 For more information, see the .txt files included in this repository.
